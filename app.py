@@ -258,14 +258,27 @@ preprocessor = Pipeline(steps=[
 	("selector", selector)
 ])
 
-# read the training data
-train = pd.read_csv("train.csv")
-X_train = train.drop(columns="price")
-y_train = train.price.copy()
+@st.cache_data
+def load_training_data():
+	train = pd.read_csv("train.csv")
+	return train.drop(columns="price"), train.price.copy()
 
-# fit and save the preprocessor
-preprocessor.fit(X_train, y_train)
-joblib.dump(preprocessor, "preprocessor.joblib")
+
+# Streamlit reruns this script on every widget change, so fit once per process
+# and keep the fitted pipeline in memory instead of rewriting a shared file.
+@st.cache_resource
+def get_fitted_preprocessor():
+	X, y = load_training_data()
+	return preprocessor.fit(X, y)
+
+
+@st.cache_resource
+def get_model():
+	with open("xgboost-model", "rb") as f:
+		return pickle.load(f)
+
+
+X_train, y_train = load_training_data()
 
 # web application
 st.set_page_config(
@@ -300,13 +313,18 @@ arrival_time = st.time_input("Arrival Time:")
 
 duration = st.number_input(
 	"Duration (mins):",
-	step=1
+	step=1,
+	min_value=1,
+	value=None,
+	placeholder="e.g. 180"
 )
 
+max_stops = int(X_train.total_stops.max())
 total_stops = st.number_input(
 	"Total Stops:",
 	step=1,
-	min_value=0
+	min_value=0,
+	max_value=max_stops
 )
 
 additional_info = st.selectbox(
@@ -329,14 +347,34 @@ x_new = pd.DataFrame(dict(
 	for col in ["date_of_journey", "dep_time", "arrival_time"]
 })
 
+def validation_errors():
+	errors = []
+	same_city = source == destination or {source, destination} == {"Delhi", "New Delhi"}
+	if same_city:
+		errors.append("Source and destination must be different cities.")
+	if duration is None:
+		errors.append("Enter the flight duration in minutes.")
+	else:
+		minutes_between = (
+			(arrival_time.hour * 60 + arrival_time.minute)
+			- (dep_time.hour * 60 + dep_time.minute)
+		) % (24 * 60)
+		if duration % (24 * 60) != minutes_between:
+			errors.append(
+				f"Duration doesn't match the departure and arrival times "
+				f"(they are {minutes_between // 60}h {minutes_between % 60}m apart, "
+				f"or that plus whole days)."
+			)
+	return errors
+
+
 if st.button("Predict"):
-	saved_preprocessor = joblib.load("preprocessor.joblib")
-	x_new_pre = saved_preprocessor.transform(x_new)
-
-	with open("xgboost-model", "rb") as f:
-		model = pickle.load(f)
-	x_new_xgb = xgb.DMatrix(x_new_pre)
-	pred = model.predict(x_new_xgb)[0]
-
-	st.info(f"The predicted price is {pred:,.0f} INR")
+	errors = validation_errors()
+	if errors:
+		for message in errors:
+			st.error(message)
+	else:
+		x_new_pre = get_fitted_preprocessor().transform(x_new)
+		pred = get_model().predict(xgb.DMatrix(x_new_pre))[0]
+		st.info(f"The predicted price is {pred:,.0f} INR")
 
