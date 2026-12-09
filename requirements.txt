@@ -3,5 +3,5 @@ pandas
 scikit-learn
 streamlit
 feature-engine
-xgboost
+xgboost<3
 joblib
